@@ -50,7 +50,16 @@ jobs:
       PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Secrets present?
+        id: ready
+        env:
+          K: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          if [ -n "$K" ]; then echo "ok=yes" >> "$GITHUB_OUTPUT"
+          else echo "SOURCE_DEPLOY_KEY is not set yet; nothing to do."; echo "ok=no" >> "$GITHUB_OUTPUT"; fi
+
       - name: Check out the private source (read-only)
+        if: steps.ready.outputs.ok == 'yes'
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           repository: arunmuthuganesh/expense-tracker-private
@@ -60,6 +69,7 @@ jobs:
           persist-credentials: false
 
       - name: Anything to build?
+        if: steps.ready.outputs.ok == 'yes'
         id: plan
         run: |
           v=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' src/android/app/build.gradle | head -1)
