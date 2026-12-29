@@ -1,0 +1,147 @@
+# Builds the Expense Tracker Android app from the PRIVATE repo arunmuthuganesh/expense-tracker-private
+# and publishes the signed APK here. Standard GitHub runners are free in public repos, so this
+# runs without an Actions budget. Same method as logwork-releases.
+#
+# What is public: this file, the run logs, the releases (the APK and its notes). The source is
+# checked out read-only for the build and never uploaded. Gradle's output is kept out of the
+# log, so it doesn't show source or test data. No artifacts are uploaded; the APK goes only to the release.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   SOURCE_DEPLOY_KEY          private half of a read-only deploy key on expense-tracker-private
+#   ANDROID_KEYSTORE_BASE64    expense-release.jks, base64
+#   EXPENSE_KEYSTORE_PASSWORD  keystore password
+#   EXPENSE_KEY_PASSWORD       password of the key "expense"
+#
+# Secrets are never given to pull requests from forks, and this workflow has no pull_request
+# trigger at all. Actions are pinned to commit SHAs.
+#
+# When it publishes: hourly it reads versionName in android/app/build.gradle on main and builds
+# only if no release has that tag yet. So a release happens when a version bump is merged to
+# main in the private repo. A manual run can rebuild or build without publishing.
+name: Build Expense APK
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of expense-tracker-private to build
+        default: main
+        type: string
+      publish:
+        description: Publish a release (off = build and check only)
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      SRC_REF: ${{ inputs.ref || 'main' }}
+      PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the private source (read-only)
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          repository: arunmuthuganesh/expense-tracker-private
+          ref: ${{ env.SRC_REF }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          path: src
+          persist-credentials: false
+
+      - name: Anything to build?
+        id: plan
+        run: |
+          v=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' src/android/app/build.gradle | head -1)
+          code=$(sed -n 's/.*versionCode \([0-9]*\).*/\1/p' src/android/app/build.gradle | head -1)
+          echo "Source $(git -C src rev-parse --short HEAD) has $v ($code)"
+          if ! [[ "$v" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "::error::Can't read versionName"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = schedule ] && gh release view "$v" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $v already exists; nothing to build."
+            echo "build=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Java
+        if: steps.plan.outputs.build == 'yes'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Restore the signing keystore
+        if: steps.plan.outputs.build == 'yes'
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KS" || { echo "::error::ANDROID_KEYSTORE_BASE64 is missing"; exit 1; }
+          umask 077
+          printf '%s' "$KS" | base64 --decode > src/expense-release.jks
+
+      - name: Test and build the signed APK
+        if: steps.plan.outputs.build == 'yes'
+        working-directory: src/android
+        env:
+          EXPENSE_KEYSTORE_PASSWORD: ${{ secrets.EXPENSE_KEYSTORE_PASSWORD }}
+          EXPENSE_KEY_PASSWORD: ${{ secrets.EXPENSE_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          # The log is public, so Gradle's output stays in a file that is never uploaded. On failure
+          # only the names of failed tasks and tests are shown (no source lines, no test data).
+          if ! ./gradlew testDebugUnitTest assembleRelease --no-daemon --console=plain > "$RUNNER_TEMP/gradle.log" 2>&1; then
+            grep -E '^> Task .* FAILED$|^[A-Za-z0-9_.]+ > .* FAILED$|^[0-9]+ tests? completed' "$RUNNER_TEMP/gradle.log" | head -40 || true
+            echo "::error::Build or unit tests failed. Run them on the PC or in a Claude session to see details."
+            exit 1
+          fi
+          tail -1 "$RUNNER_TEMP/gradle.log"
+          rm -f ../expense-release.jks
+
+      - name: Check it is signed with the Expense release key
+        if: steps.plan.outputs.build == 'yes'
+        run: |
+          apk=src/android/app/build/outputs/apk/release/app-release.apk
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          "$signer" verify --print-certs "$apk" > certs.txt
+          sha=$(grep -i 'SHA-256 digest' certs.txt | head -1 | awk '{print $NF}' | tr 'A-F' 'a-f')
+          echo "Signer SHA-256: $sha"
+          case "$sha" in
+            53ae52bf*a9ba) ;;
+            *) echo "::error::APK is not signed with the Expense release key (53:AE:52:BF…A9:BA). Nothing published."; exit 1;;
+          esac
+          v=${{ steps.plan.outputs.version }}
+          cp "$apk" "ExpenseTracker-$v.apk"
+          cp "$apk" ExpenseApp.apk
+          sha256sum "ExpenseTracker-$v.apk"
+
+      - name: Publish the release
+        if: steps.plan.outputs.build == 'yes' && env.PUBLISH == 'true'
+        env:
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          # Notes: this version's changelog lines from web/version.json, written for the user.
+          node -e 'const v=require("./src/web/version.json"),t=process.argv[1].replace(/^v/,"");const e=v.changelog.find(c=>c.version===t);console.log(e&&e.changes.filter(x=>x!=="Version bump").join("\n")||"Release v"+t)' "$V" > notes.md
+          cat notes.md
+          if gh release view "$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$V" --repo "$GITHUB_REPOSITORY" --latest
+          else
+            gh release create "$V" --repo "$GITHUB_REPOSITORY" --title "$V" --notes-file notes.md --latest
+          fi
+          gh release upload "$V" "ExpenseTracker-$V.apk" ExpenseApp.apk --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Published https://github.com/$GITHUB_REPOSITORY/releases/tag/$V"
+          echo "Next: point web/public/update.json in the private repo at it and deploy the web app."
+
+      - name: Clean up
+        if: always()
+        run: rm -f src/expense-release.jks
